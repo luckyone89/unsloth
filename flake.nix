@@ -88,7 +88,7 @@
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
 
-            npmDepsHash = "sha256-X3rn47RhnT79HsPs+3F4KCod16/zWM8rIOpF7sAaIyM=";
+            npmDepsHash = "sha256-ep53xS/wMCQ8lr1U58PUTdFbZVHWf/EgUk4ZtgV4OgI=";
 
             # .npmrc's min-release-age / allow-git need npm >= 11.10; the deps are already
             # pinned and hashed by the lockfile here, so the fetcher ignores them.
