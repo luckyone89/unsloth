@@ -16,6 +16,7 @@ from functools import lru_cache
 from typing import Any, Callable, Optional
 
 from .diffusion_fp8_dequant import dequant_rows, fused_dequant_enabled
+from .diffusion_compiling import is_compiling as _thread_compiling
 
 NATIVE_INT8 = "int8"
 NATIVE_FP8 = "fp8"
@@ -38,6 +39,9 @@ _INT_MM_MIN_ROWS = 17
 _INT_MM_CHUNK_ELEMS = 1 << 25
 # Compiled linear holds int32 acc + output chunk (6 B/elem); eager's row budget keeps its peak <= eager's (#15183 used 4x).
 _INT_MM_FUSED_CHUNK_ELEMS = _INT_MM_CHUNK_ELEMS
+# Codes step: 3 B per input feature per row (rotated fp16 + int8), no int32 [M, N]; the fused path's byte budget.
+_CUT16_CHUNK_BYTES = 6 * _INT_MM_FUSED_CHUNK_ELEMS
+_CUT16_ROW_BYTES_PER_IN = 3
 # ``0`` keeps eager CUDA W8A8 kernels instead of one compiled function per linear.
 NATIVE_INT8_FUSED_ENV = "UNSLOTH_NATIVE_INT8_FUSED"
 # fp8 codes a native fp8 layer may hold; e5m2 only from a checkpoint (the quantise path writes e4m3fn).
@@ -681,7 +685,7 @@ def native_linear_class():
 
         def _stored_weight(self, dtype: Any) -> Any:
             scale = self.weight_scale.view(torch.float32)
-            if not torch.compiler.is_compiling() and fused_dequant_enabled():
+            if not _thread_compiling() and fused_dequant_enabled():
                 return dequant_rows(
                     self.weight_q,
                     scale,
@@ -691,7 +695,7 @@ def native_linear_class():
                 )
             if self.scheme != NATIVE_FP8:
                 wide = self.weight_q.to(torch.float32)
-            elif torch.compiler.is_compiling():
+            elif _thread_compiling():
                 wide = fp8_bits_to_float32(self.weight_q, self.fp8_format)
             elif self.weight_q.device.type == "mps":
                 lut = fp8_lookup_table(self.fp8_format, str(self.weight_q.device))
@@ -709,7 +713,7 @@ def native_linear_class():
                 and x.dtype is torch.float32
                 and x.device.type == "cpu"
                 and self.weight_q.device.type == "cpu"
-                and not torch.compiler.is_compiling()
+                and not _thread_compiling()
                 and not (torch.is_grad_enabled() and x.requires_grad)
             ):
                 out = _cpu_widen_scratch(self.weight_q.numel()).view(self.weight_q.shape)
@@ -753,7 +757,7 @@ def native_linear_class():
             x_scale = x_scale.clamp_(min = 1e-12).div_(127.0)
             xq = torch.mul(x2, x_scale.reciprocal()).round_().clamp_(-127, 127).to(torch.int8)
             # A rotated input is a matmul output, row-major; an un-rotated one follows its producer's layout.
-            if not self.rot_group and (torch.compiler.is_compiling() or not xq.is_contiguous()):
+            if not self.rot_group and (_thread_compiling() or not xq.is_contiguous()):
                 op = getattr(self, "_row_major", None)
                 xq = op(xq) if op is not None else xq.contiguous()
             return self._int_mm_from_q(xq, x_scale, x2.dtype)
@@ -765,7 +769,7 @@ def native_linear_class():
                 self.bias is None
                 and x_dtype == torch.float16
                 and xq.is_cuda
-                and not torch.compiler.is_compiling()
+                and not _thread_compiling()
             ):
                 from . import diffusion_int8_cutlass as _cut  # noqa: PLC0415
                 tile = _cut.native_tile(xq, self.weight_q, x_scale, w_scale)
@@ -788,7 +792,7 @@ def native_linear_class():
             """NVIDIA, traced forward only: the fused rotation + act quant (``diffusion_native_w8a8_cuda``)."""
             if not (
                 self.rot_group
-                and torch.compiler.is_compiling()
+                and _thread_compiling()
                 and x.is_cuda
                 and x.dtype == torch.bfloat16
                 and cuda_rotq.shape_ok(self.in_features, self.rot_group)
@@ -837,7 +841,7 @@ def native_linear_class():
             if x.requires_grad and torch.is_grad_enabled():
                 return False
             index = x.device.index
-            if not torch.compiler.is_compiling() and index not in rdna._STATE["on"]:
+            if not _thread_compiling() and index not in rdna._STATE["on"]:
                 rdna.prepare(x.device)
             return rdna.enabled_for(index) and self._int_mm_ok(
                 x.numel() // max(1, self.in_features)
@@ -848,7 +852,7 @@ def native_linear_class():
             rows = x2.shape[0]
             # Eager materialises fp32 [rows, features] temporaries (inductor fuses them): cap them per chunk.
             chunk = _INT_MM_CHUNK_ELEMS // max(self.in_features, self.out_features)
-            if torch.compiler.is_compiling() or rows <= chunk or chunk < 2 * _INT_MM_MIN_ROWS:
+            if _thread_compiling() or rows <= chunk or chunk < 2 * _INT_MM_MIN_ROWS:
                 out = self._int_mm_rows(x2).to(x.dtype)
             else:
                 out = torch.cat(
@@ -873,8 +877,7 @@ def native_linear_class():
             )
             if not entry:
                 return None
-            # Same row budget as the fused path: never codes for every row at once.
-            chunk = _INT_MM_FUSED_CHUNK_ELEMS // max(self.in_features, self.out_features)
+            chunk = _CUT16_CHUNK_BYTES // (_CUT16_ROW_BYTES_PER_IN * max(1, self.in_features))
             parts = (
                 (x2,)
                 if rows <= chunk or chunk < 2 * _INT_MM_MIN_ROWS
@@ -926,8 +929,16 @@ def native_linear_class():
                     raise  # as for the codes: _int_mm needs more, and every plan stays valid
                 except Exception:  # noqa: BLE001 - the same maths in eager below
                     _cut._NATIVE_PLAN.clear()
-            acc = torch._int_mm(xq, self.weight_q.t())
-            return torch.mul(acc, xs).mul_(ws).to(x2.dtype)
+            # This fallback makes an int32 [M, N] product: its rows keep the fused path's int32 budget.
+            acc_rows = _INT_MM_FUSED_CHUNK_ELEMS // max(self.in_features, self.out_features)
+            n = -(-xq.shape[0] // max(acc_rows, 2 * _INT_MM_MIN_ROWS))
+            if n == 1:
+                acc = torch._int_mm(xq, self.weight_q.t())
+                return torch.mul(acc, xs).mul_(ws).to(x2.dtype)
+            out = x2.new_empty(xq.shape[0], self.out_features)
+            for q, s, o in zip(xq.tensor_split(n), xs.tensor_split(n), out.tensor_split(n)):
+                o.copy_(torch.mul(torch._int_mm(q, self.weight_q.t()), s).mul_(ws))
+            return out
 
         def _forward_fused(self, x: Any) -> Any:
             """Chunked compiled forward; None = use eager kernels (also during CUDA graph capture)."""
@@ -1056,7 +1067,7 @@ def native_linear_class():
                 and self.bias is None
                 and x.is_cuda
                 and x.dtype == torch.float16
-                and not torch.compiler.is_compiling()
+                and not _thread_compiling()
             ):
                 # race once per card and shape, before any graph capture
                 from . import diffusion_int8_cutlass as _cut  # noqa: PLC0415
@@ -1069,7 +1080,7 @@ def native_linear_class():
                 return self._forward_rdna(x)
             if self.act_int8 and self._cuda_rotq_on(x):
                 return self._forward_cuda_rotq(x)
-            if self.act_int8 and x.is_cuda and not torch.compiler.is_compiling():
+            if self.act_int8 and x.is_cuda and not _thread_compiling():
                 out = self._forward_fused(x)
                 if out is not None:
                     return out
