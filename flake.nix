@@ -186,7 +186,7 @@
 
             cargoRoot = "studio/src-tauri";
             buildAndTestSubdir = "studio/src-tauri";
-            cargoHash = "sha256-0G1XDtSTvVNDrOAITnnH2u4IEakrJpKnv/SIBPr8JWc=";
+            cargoHash = "sha256-2J/rzAs4nC1lwvdgezqtPX3fVr6EVITyo9t2QK72hpc=";
 
             postPatch = ''
               mkdir -p studio/frontend
