@@ -255,6 +255,9 @@
                       # flm
                       curl
                       util-linux # libuuid
+                      # Computer use on Wayland: the backend dlopens libpipewire-0.3.so.0
+                      # by name to capture the screen-cast stream.
+                      pipewire
                     ]
                   )
                 }
