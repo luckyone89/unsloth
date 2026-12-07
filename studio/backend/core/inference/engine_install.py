@@ -1233,6 +1233,44 @@ def driver_library_path(env: dict[str, str]) -> str | None:
     return os.pathsep.join(entries) or None
 
 
+_SYSTEM_CA_BUNDLES = (
+    "/etc/ssl/certs/ca-certificates.crt",  # Debian, Ubuntu, Arch, NixOS, Gentoo
+    "/etc/pki/tls/certs/ca-bundle.crt",  # Fedora, RHEL
+    "/etc/ssl/ca-bundle.pem",  # openSUSE
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+)
+_HASHED_CERT = re.compile(r"[0-9a-f]{8}\.\d+")
+
+
+def fallback_ca_bundle() -> str | None:
+    """A CA bundle for installer children when this interpreter's OpenSSL finds none.
+
+    uv's standalone Pythons look only at /etc/ssl/cert.pem and a hashed /etc/ssl/certs.
+    NixOS has neither, so every urllib download fails with CERTIFICATE_VERIFY_FAILED."""
+    if sys.platform != "linux":
+        return None
+    import ssl
+
+    paths = ssl.get_default_verify_paths()
+    if paths.cafile:
+        return None
+    try:
+        if paths.capath and any(_HASHED_CERT.fullmatch(name) for name in os.listdir(paths.capath)):
+            return None
+    except OSError:
+        pass
+    for bundle in _SYSTEM_CA_BUNDLES:
+        if os.path.isfile(bundle):
+            return bundle
+    try:
+        import certifi
+
+        bundle = certifi.where()
+    except Exception:
+        return None
+    return bundle if os.path.isfile(bundle) else None
+
+
 def install_environment() -> dict[str, str]:
     # Do not inherit Studio's resolver overrides, Python overlays or credentials.
     env = {
@@ -1291,6 +1329,9 @@ def install_environment() -> dict[str, str]:
     # The install checks import the engine, whose device detection needs the driver.
     if driver := driver_library_path(dict(os.environ)):
         env["LD_LIBRARY_PATH"] = driver
+    if not env.get("SSL_CERT_FILE") and not env.get("SSL_CERT_DIR"):
+        if bundle := fallback_ca_bundle():
+            env["SSL_CERT_FILE"] = bundle
     env["PYTHONNOUSERSITE"] = "1"
     env["UV_NO_CONFIG"] = "1"
     env["UV_CONCURRENT_DOWNLOADS"] = "4"

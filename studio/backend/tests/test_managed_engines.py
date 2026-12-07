@@ -3284,3 +3284,26 @@ def test_native_worker_wsl_pinned_memory(monkeypatch, name, platform, version, w
     engine = managed_engine.ManagedEngine(name)
     env = engine._native_runtime_env({"platform": platform, "version": version, "path": "/env"}, 1)
     assert env.get("VLLM_WSL2_ENABLE_PIN_MEMORY") == expected
+
+
+def test_installer_supplies_a_ca_bundle_when_openssl_finds_none(monkeypatch, tmp_path):
+    import ssl
+
+    bundle = tmp_path / "ca-certificates.crt"
+    bundle.write_text("")
+    empty = tmp_path / "certs"
+    empty.mkdir()
+    for key in ("SSL_CERT_FILE", "SSL_CERT_DIR"):
+        monkeypatch.delenv(key, raising = False)
+    monkeypatch.setattr(install.sys, "platform", "linux")
+    monkeypatch.setattr(install, "_SYSTEM_CA_BUNDLES", (str(bundle),))
+    monkeypatch.setattr(
+        ssl,
+        "get_default_verify_paths",
+        lambda: ssl.DefaultVerifyPaths(None, str(empty), "", "", "", ""),
+    )
+    assert install.install_environment()["SSL_CERT_FILE"] == str(bundle)
+    (empty / "0123abcd.0").write_text("")
+    assert "SSL_CERT_FILE" not in install.install_environment()
+    monkeypatch.setenv("SSL_CERT_DIR", "/chosen")
+    assert "SSL_CERT_FILE" not in install.install_environment()
