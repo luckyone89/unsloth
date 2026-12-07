@@ -1477,6 +1477,38 @@ def _validate_training_platform(request: TrainingStartRequest) -> None:
         )
 
 
+def _validate_low_precision_platform(request: TrainingStartRequest, training_kwargs: dict) -> None:
+    precision = request.lora_base_precision or "default"
+    full_precision = request.full_finetuning_precision or "default"
+    if precision == "default" and request.qat_scheme is None and full_precision == "default":
+        return
+    from utils.hardware import hardware
+
+    chosen = (
+        f"lora_base_precision '{precision}'"
+        if precision != "default"
+        else f"qat_scheme '{request.qat_scheme}'"
+        if request.qat_scheme is not None
+        else f"full_finetuning_precision '{full_precision}'"
+    )
+    reason = None
+    if hardware.DEVICE in (hardware.DeviceType.MLX, hardware.DeviceType.CPU):
+        reason = "needs an NVIDIA (or Intel XPU) GPU; MLX and CPU training have no such option"
+    elif full_precision != "default" and (
+        hardware.DEVICE != hardware.DeviceType.CUDA or hardware.IS_ROCM
+    ):
+        reason = "runs on NVIDIA GPUs only (the int8 kernels are CUDA Triton)"
+    elif training_kwargs.get("gguf_file"):
+        reason = "cannot train a GGUF file, whose packed blocks are already the frozen base"
+    elif (training_kwargs.get("parallel") or {}).get("launcher") == "multi_process":
+        reason = (
+            "runs in one process only in Studio; pick parallel_mode 'single' or 'layer_split', "
+            "or lora_base_precision 'default' and no qat_scheme"
+        )
+    if reason:
+        raise HTTPException(status_code = 400, detail = f"{chosen} {reason}.")
+
+
 # A plain folder name: no separators, globs, drive letters or dot segments.
 _CHECKPOINT_SUBFOLDER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 # The frontend's LR_DEFAULT_DECISION_FULL; the model defaults hold the LoRA rate.
@@ -1714,6 +1746,9 @@ def _prepare_resume_resource_provenance(
             continue
         value = stored[field]
         setattr(request, field, list(value) if isinstance(value, list) else value)
+    request.lora_base_precision = stored.get("lora_base_precision") or "default"
+    request.qat_scheme = stored.get("qat_scheme") or None
+    request.full_finetuning_precision = stored.get("full_finetuning_precision") or "default"
 
     stored_dataset = _normalized_optional_string(stored.get("hf_dataset"))
     requested_dataset = _normalized_optional_string(request.hf_dataset)
@@ -2495,6 +2530,9 @@ async def _admit_training_request(
         "offload_vram_gb_per_device": request.offload_vram_gb_per_device,
         "prefetch_depth": request.prefetch_depth,
         "gguf_int8_base": request.gguf_int8_base,
+        "lora_base_precision": request.lora_base_precision,
+        "qat_scheme": request.qat_scheme,
+        "full_finetuning_precision": request.full_finetuning_precision,
         "offload_optimizer_state": request.offload_optimizer_state,
         "async_checkpoint": request.async_checkpoint,
         "use_rslora": request.use_rslora,
@@ -2591,6 +2629,7 @@ async def _admit_training_request(
 
     if request.parallel_mode is not None or request.parallel_spec:
         await _plan_parallel_training(request, training_kwargs, hf_token)
+    _validate_low_precision_platform(request, training_kwargs)
     refusal = _async_checkpoint_refusal(training_kwargs) if request.async_checkpoint else None
     if refusal is not None:
         raise HTTPException(status_code = 400, detail = refusal)
@@ -3686,6 +3725,8 @@ async def stream_training_progress(
 
         last_step = resume_from_step if resume_from_step is not None else -1
         no_update_count = 0
+        last_drafter_status = None
+        last_drafter_update_poll = 0
         # The stall timeout applies only once the run is stepping
         seen_live_step = (resume_from_step is not None and resume_from_step > 0) or bool(
             backend.step_history
@@ -3742,6 +3783,7 @@ async def stream_training_progress(
                         )
                         last_step = current_step
                         no_update_count = 0
+                        last_drafter_update_poll = 0
                         seen_live_step = True
                     else:
                         no_update_count += 1
@@ -3787,8 +3829,18 @@ async def stream_training_progress(
                             event_id = 0,
                         )
 
-                # Fires only once stepping: a long pre-first-step prep phase is not a stall.
-                if seen_live_step and no_update_count > _PROGRESS_STALL_TIMEOUT_POLLS:
+                # Drafter batches and steps advance independently of the frozen fine-tune step.
+                status_message = getattr(tp_inner, "status_message", "") or ""
+                if (
+                    status_message.startswith("Training drafter")
+                    and status_message != last_drafter_status
+                ):
+                    last_drafter_status = status_message
+                    last_drafter_update_poll = no_update_count
+                if (
+                    seen_live_step
+                    and no_update_count - last_drafter_update_poll > _PROGRESS_STALL_TIMEOUT_POLLS
+                ):
                     logger.warning("Progress stream timeout - no updates received")
                     tp_timeout = getattr(
                         getattr(backend, "trainer", None), "training_progress", None
@@ -4177,7 +4229,7 @@ async def start_diffusion_training(
     # An API key with no token of its own must not reach the operator's saved HF login.
     config["allow_ambient"] = via_api_key is not True
     try:
-        from utils.paths import outputs_root, resolve_output_dir
+        from utils.paths import account_path, outputs_root, resolve_output_dir
 
         config["data_dir"] = str(_resolve_diffusion_data_dir(config["data_dir"]))
         # A name cleaning to nothing resolves to the outputs ROOT, where listings never see the adapter.
@@ -4193,11 +4245,18 @@ async def start_diffusion_training(
             )
         config["output_dir"] = str(out_dir)
         # Persistent cond cache gets the same containment; blank means the default cache, never the outputs root.
-        from core.training.diffusion_train_extras import cond_cache_is_off
+        from core.training.diffusion_train_extras import (
+            DEFAULT_COND_CACHE_SUBDIR,
+            cond_cache_is_off,
+        )
 
         cond_cache = str(config.get("cond_cache_dir") or "").strip()
         cond_cache_off = cond_cache_is_off(cond_cache)
-        if cond_cache_off:
+        # A resumed run sends back the default path it was given; treat that as unset.
+        if cond_cache_off or (
+            Path(cond_cache).is_absolute()
+            and Path(cond_cache).resolve() == account_path(DEFAULT_COND_CACHE_SUBDIR).resolve()
+        ):
             cond_cache = ""
         cond_cache_dir = resolve_output_dir(cond_cache) if cond_cache else None
         # A cache resolving to the trained-models dir falls back to the default, not one flat safetensors per latent there.

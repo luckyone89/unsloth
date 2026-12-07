@@ -272,6 +272,68 @@ test("saving and reloading a config keeps the GGUF int8 base choice", () => {
   assert.equal(useTrainingConfigStore.getState().ggufInt8Base, "off");
 });
 
+test("saving and reloading a config keeps the LoRA base precision and QAT scheme", () => {
+  seedTunedModelDefaults();
+  useTrainingConfigStore.setState({ loraBasePrecision: "fp8_lora", qatScheme: "none" });
+  let saved = serializeConfigToYaml(useTrainingConfigStore.getState(), false);
+  useTrainingConfigStore.setState({ loraBasePrecision: "default" });
+  importConfig(saved);
+  assert.equal(useTrainingConfigStore.getState().loraBasePrecision, "fp8_lora");
+  assert.equal(useTrainingConfigStore.getState().qatScheme, "none");
+
+  useTrainingConfigStore.setState({ loraBasePrecision: "default", qatScheme: "int8-int4" });
+  saved = serializeConfigToYaml(useTrainingConfigStore.getState(), false);
+  useTrainingConfigStore.setState({ qatScheme: "none" });
+  importConfig(saved);
+  assert.equal(useTrainingConfigStore.getState().qatScheme, "int8-int4");
+  assert.equal(useTrainingConfigStore.getState().loraBasePrecision, "default");
+
+  importConfig("training:\n  lora_base_precision: fp16\n  qat_scheme: int2\n");
+  assert.equal(useTrainingConfigStore.getState().loraBasePrecision, "default");
+  assert.equal(useTrainingConfigStore.getState().qatScheme, "int8-int4");
+  importConfig("training:\n  qat_scheme: null\n");
+  assert.equal(useTrainingConfigStore.getState().qatScheme, "none");
+  importConfig("training:\n  lora_base_precision: NVFP4\n  qat_scheme: int4\n");
+  assert.equal(useTrainingConfigStore.getState().loraBasePrecision, "nvfp4");
+  assert.equal(useTrainingConfigStore.getState().qatScheme, "none");
+  importConfig("training:\n  qat_scheme: int4\n");
+  assert.equal(useTrainingConfigStore.getState().loraBasePrecision, "default");
+  assert.equal(useTrainingConfigStore.getState().qatScheme, "int4");
+  importConfig("training:\n  lora_base_precision: mxfp4\n");
+  assert.equal(useTrainingConfigStore.getState().loraBasePrecision, "mxfp4");
+  assert.equal(useTrainingConfigStore.getState().qatScheme, "none");
+  importConfig("training:\n  qat_scheme: int4\n  full_finetuning_precision: INT8\n");
+  assert.equal(useTrainingConfigStore.getState().fullFinetuningPrecision, "int8");
+  assert.equal(useTrainingConfigStore.getState().qatScheme, "none");
+  importConfig("training:\n  full_finetuning_precision: fp4\n");
+  assert.equal(useTrainingConfigStore.getState().fullFinetuningPrecision, "int8");
+  importConfig("training:\n  full_finetuning_precision: default\n  qat_scheme: int4\n");
+  assert.equal(useTrainingConfigStore.getState().fullFinetuningPrecision, "default");
+  assert.equal(useTrainingConfigStore.getState().qatScheme, "int4");
+  useTrainingConfigStore.setState({ fullFinetuningPrecision: "int8", qatScheme: "none" });
+  const savedInt8 = serializeConfigToYaml(useTrainingConfigStore.getState(), false);
+  useTrainingConfigStore.setState({ fullFinetuningPrecision: "default" });
+  importConfig(savedInt8);
+  assert.equal(useTrainingConfigStore.getState().fullFinetuningPrecision, "int8");
+  useTrainingConfigStore.setState({ fullFinetuningPrecision: "default", qatScheme: "int4" });
+  useTrainingConfigStore.getState().setFullFinetuningPrecision("int8");
+  assert.equal(useTrainingConfigStore.getState().qatScheme, "none");
+  useTrainingConfigStore.getState().setQatScheme("int8");
+  assert.equal(useTrainingConfigStore.getState().fullFinetuningPrecision, "default");
+});
+
+test("a low-bit base and QAT turn each other off", () => {
+  const store = useTrainingConfigStore.getState();
+  store.setQatScheme("fp8-int4");
+  store.setLoraBasePrecision("mxfp4");
+  assert.equal(useTrainingConfigStore.getState().qatScheme, "none");
+  store.setQatScheme("int4");
+  assert.equal(useTrainingConfigStore.getState().loraBasePrecision, "default");
+  assert.equal(useTrainingConfigStore.getState().qatScheme, "int4");
+  store.setLoraBasePrecision("default");
+  assert.equal(useTrainingConfigStore.getState().qatScheme, "int4");
+});
+
 test("saving and reloading a config keeps optimizer state offload and background checkpoint saves", () => {
   seedTunedModelDefaults();
   useTrainingConfigStore.setState({ offloadOptimizerState: true, asyncCheckpoint: true });
