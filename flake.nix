@@ -337,7 +337,8 @@
                 runHook postInstall
               '';
 
-              doInstallCheck = true;
+              # The CUDA build links libcuda.so.1 from the NVIDIA driver, absent in the sandbox.
+              doInstallCheck = !cudaSupport;
               installCheckPhase = ''
                 $out/bin/whisper-server --help >/dev/null
               '';
