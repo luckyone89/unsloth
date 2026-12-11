@@ -11,10 +11,36 @@ from typing import Any, Optional
 LORA_BASE_PRECISION_LOAD_KWARGS: dict[str, dict[str, Any]] = {
     "fp8": {"load_in_4bit": False, "load_in_fp8": True},
     "fp8_block": {"load_in_4bit": False, "load_in_fp8": "block"},
+    "fp8_block_experts": {"load_in_4bit": False, "load_in_fp8": "block"},
     "fp8_lora": {"load_in_4bit": False, "float8_training": "fp8_lora"},
     "nvfp4": {"load_in_4bit": "nvfp4"},
     "mxfp4": {"load_in_4bit": "mxfp4"},
 }
+
+# load_in_fp8 alone keeps a 16-bit MoE's routed-expert stacks in 16 bit; this env var opts them into block FP8.
+LORA_BASE_PRECISION_ENV: dict[str, dict[str, str]] = {
+    "fp8_block_experts": {"UNSLOTH_MOE_EXPERTS_QUANTIZE": "fp8_block"},
+}
+
+
+def _zoo_expert_formats() -> tuple:
+    try:
+        from unsloth_zoo.packed_experts import EXPERTS_QUANTIZE_FORMATS
+    except ImportError:
+        return ()
+    return tuple(EXPERTS_QUANTIZE_FORMATS)
+
+
+def lora_base_precision_env(precision: str) -> dict[str, str]:
+    env = LORA_BASE_PRECISION_ENV.get(precision, {})
+    fmt = env.get("UNSLOTH_MOE_EXPERTS_QUANTIZE")
+    if fmt is not None and fmt not in _zoo_expert_formats():
+        raise RuntimeError(
+            f"lora_base_precision '{precision}' needs a newer unsloth_zoo with {fmt} routed experts. "
+            "Update with `unsloth studio update`, or pick 'fp8_block'."
+        )
+    return dict(env)
+
 
 # Full Finetuning: the float8_training recipe Core trains the Linear layers with.
 FULL_FINETUNING_PRECISION_RECIPES: dict[str, str] = {"int8": "int8"}
@@ -83,6 +109,93 @@ def low_precision_module_counts(model: Any) -> dict[str, int]:
         elif "float8" in dtype:
             counts[f"{name}[{dtype.replace('torch.', '')}]"] += 1
     return dict(counts)
+
+
+# lora_base_precision choices that ask Core for load_in_fp8; an FP8 layer shows under one of these names.
+_LOAD_IN_FP8_PRECISIONS = ("fp8", "fp8_block", "fp8_block_experts")
+_FP8_COUNT_MARKERS = ("Float8", "FP8", "Fp8", "float8")
+
+
+def _quant_config_dict(quant: Any) -> dict:
+    if isinstance(quant, dict):
+        return quant
+    to_dict = getattr(quant, "to_dict", None)
+    if callable(to_dict):
+        try:
+            return dict(to_dict())
+        except Exception:
+            pass
+    return {"quant_method": getattr(quant, "quant_method", None)}
+
+
+def _checkpoint_quant_config(model: Any) -> Optional[dict]:
+    config = getattr(model, "config", None)
+    text_config = getattr(config, "text_config", None)
+    quant = getattr(config, "quantization_config", None) or getattr(
+        text_config, "quantization_config", None
+    )
+    return _quant_config_dict(quant) if quant else None
+
+
+def _describe_quant(quant: dict) -> str:
+    method = quant.get("quant_method")
+    method = str(getattr(method, "value", method) or "unknown").lower()
+    algo = quant.get("quant_algo") or (quant.get("quantization") or {}).get("quant_algo")
+    return f"{method} ({algo})" if algo else method
+
+
+def fp8_not_applied_warning(precision: Any, model: Any, counts: dict) -> Optional[str]:
+    """The run warning when FP8 base precision converted no layer: Core keeps a checkpoint that is already
+    quantized (bitsandbytes, MXFP4, NVFP4, GPTQ...) in its own format and only prints it to the log."""
+    if precision not in _LOAD_IN_FP8_PRECISIONS or model is None:
+        return None
+    if any(marker in name for name in counts for marker in _FP8_COUNT_MARKERS):
+        return None
+    config = getattr(model, "config", None)
+    name = getattr(config, "_name_or_path", None) or "this model"
+    quant = _checkpoint_quant_config(model)
+    if quant is not None:
+        return (
+            f"FP8 base precision was not applied: {name} is already quantized as {_describe_quant(quant)}, "
+            "and only 16-bit checkpoints are converted to FP8. It trains in its own format instead. "
+            "For FP8, pick the model's 16-bit (bf16) checkpoint."
+        )
+    return f"FP8 base precision was not applied: Unsloth converted no layer of {name} to FP8."
+
+
+_FP8_LORA_KERNELS = "unsloth.kernels.fp8_lora"
+
+
+def fp8_lora_gemm_summary(
+    stats: Optional[dict] = None, compiled: bool = False
+) -> Optional[tuple[str, bool]]:
+    """(log line, warn) from Core's counters in the already imported kernel module; never imports torch or Unsloth.
+    compiled: warn when no base GEMM was counted."""
+    if stats is None:
+        import sys
+
+        module = sys.modules.get(_FP8_LORA_KERNELS)
+        # Older Core leaves some 16-bit fallback paths uncounted and would read as all fp8.
+        if getattr(module, "FP8_LORA_STATS_VERSION", 0) < 2:
+            return None
+        stats = getattr(module, "FP8_LORA_STATS", None)
+    if not isinstance(stats, dict):
+        return None
+    try:
+        fwd, dgrad = int(stats.get("fwd", 0)), int(stats.get("dgrad", 0))
+        fwd_16, dgrad_16 = int(stats["fwd_16bit"]), int(stats["dgrad_16bit"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    fp8, fallback = fwd + dgrad, fwd_16 + dgrad_16
+    if fp8 + fallback == 0:
+        return "FP8 LoRA: no base GEMM was counted", compiled
+    line = (
+        f"FP8 LoRA base GEMMs: fp8 forward {fwd}, backward {dgrad}; "
+        f"16-bit fallbacks forward {fwd_16}, backward {dgrad_16} "
+        "(counted GEMMs only: compiled code, CUDA graph replays and fused kernels reading the weight "
+        "directly are partly uncounted)"
+    )
+    return line, fallback > 0 or fp8 == 0
 
 
 LORA_PRECISION_CHOICES = ("fp8_lora", "gguf_int8_base")
