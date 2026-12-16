@@ -88,6 +88,10 @@
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
 
+            # Covers package-lock.json; bump it after any lockfile change. To print the new
+            # value: nix run nixpkgs#prefetch-npm-deps studio/frontend/package-lock.json
+            # (importNpmLock would avoid the hash, but npm rejects its file: rewrites against
+            # package.json's `overrides`.)
             npmDepsHash = "sha256-tXkVhnBCmdcyjlqs3sUnUKT/pM8rNTmk3MPfmgNFWX8=";
 
             # .npmrc's min-release-age / allow-git need npm >= 11.10; the deps are already
@@ -186,7 +190,9 @@
 
             cargoRoot = "studio/src-tauri";
             buildAndTestSubdir = "studio/src-tauri";
-            cargoHash = "sha256-oqYsCZGuEg+CP8HklNZetioVC9lbl68kxmWjZsEQKQY=";
+            # Vendor crates straight from Cargo.lock's checksums (no cargoHash to bump).
+            # A git dependency would need its hash in cargoLock.outputHashes.
+            cargoLock.lockFile = ./studio/src-tauri/Cargo.lock;
 
             postPatch = ''
               mkdir -p studio/frontend
