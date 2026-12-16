@@ -88,7 +88,7 @@
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
 
-            npmDepsHash = "sha256-if/lxGbYglDZZFG35A41Zb7tF3pTXi/LWrWlcnyxuZI=";
+            npmDepsHash = "sha256-tXkVhnBCmdcyjlqs3sUnUKT/pM8rNTmk3MPfmgNFWX8=";
 
             # .npmrc's min-release-age / allow-git need npm >= 11.10; the deps are already
             # pinned and hashed by the lockfile here, so the fetcher ignores them.
@@ -186,7 +186,7 @@
 
             cargoRoot = "studio/src-tauri";
             buildAndTestSubdir = "studio/src-tauri";
-            cargoHash = "sha256-qC83oYU0LZuNaCvEnqL+g+lz/ZhWRhn3rmFYidyVs8A=";
+            cargoHash = "sha256-oqYsCZGuEg+CP8HklNZetioVC9lbl68kxmWjZsEQKQY=";
 
             postPatch = ''
               mkdir -p studio/frontend
