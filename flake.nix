@@ -92,7 +92,7 @@
             # value: nix run nixpkgs#prefetch-npm-deps studio/frontend/package-lock.json
             # (importNpmLock would avoid the hash, but npm rejects its file: rewrites against
             # package.json's `overrides`.)
-            npmDepsHash = "sha256-tXkVhnBCmdcyjlqs3sUnUKT/pM8rNTmk3MPfmgNFWX8=";
+            npmDepsHash = "sha256-WWle/aRL5JOeWknu5hv74vgD8elfWjiXaOlbziDWKfw=";
 
             # .npmrc's min-release-age / allow-git need npm >= 11.10; the deps are already
             # pinned and hashed by the lockfile here, so the fetcher ignores them.
