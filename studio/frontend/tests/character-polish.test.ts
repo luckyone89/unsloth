@@ -7,9 +7,10 @@ import test from "node:test";
 
 const read = (file: string) => readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8");
 
-test("the sleep dialog keeps one height, lists times without arrow bands and names the time zone", () => {
+test("the sleep dialog fits each month's weeks, lists times without arrow bands and names the time zone", () => {
   const dialog = read("features/chat/components/sleep-until-dialog.tsx");
-  assert.match(dialog, /showOutsideDays=\{false\}[\s\S]*?fixedWeeks/);
+  assert.match(dialog, /showOutsideDays=\{false\}/);
+  assert.doesNotMatch(dialog, /fixedWeeks/);
   assert.match(dialog, /<SelectContent\s+scrollButtons=\{false\}/);
   assert.match(dialog, /`\$\{timeFormat\.format\(until\)\} \$\{zone\}`/);
   const select = read("components/ui/select.tsx");
@@ -87,7 +88,9 @@ test("neither Settings nor the sidebar marks Characters as New", () => {
   assert.doesNotMatch(read("components/app-sidebar.tsx"), /shell\.navigation\.characters"\),\s*badge:/);
 });
 
-test("the Characters page has a settings button beside Select that opens Settings > Characters", () => {
+test("Characters and Assistants each have a settings button beside Select that opens their own Settings tab", () => {
   const library = read("features/characters/components/characters-library.tsx");
-  assert.match(library, /aria-label=\{t\("characters\.settings"\)\}[\s\S]*?openDialog\("characters"\)/);
+  assert.match(library, /aria-label=\{t\(assistants \? "characters\.assistantSettings" : "characters\.settings"\)\}/);
+  assert.match(library, /openDialog\(assistants \? "assistants" : "characters"\)/);
+  assert.match(library, /\? "grid-cols-\[repeat\(auto-fill,minmax\(190px,1fr\)\)\]"/);
 });
