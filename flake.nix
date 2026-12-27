@@ -244,8 +244,14 @@
             # downloads prebuilt Ubuntu binaries into ~/.unsloth/studio/lemonade (lemond and
             # FastFlowLM's flm), which inherit this LD_LIBRARY_PATH through the Studio
             # backend. They also need an ELF interpreter at /lib64, i.e. programs.nix-ld.
+            #
+            # The Studio venv's uv-managed Python looks for CAs only at /etc/ssl/cert.pem and a
+            # hashed /etc/ssl/certs. NixOS has neither, so urllib downloads (e.g. the Strata
+            # installer) fail with CERTIFICATE_VERIFY_FAILED. The backend comes from PyPI, so
+            # give it a bundle here; a user's own SSL_CERT_FILE still wins.
             preFixup = lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
               gappsWrapperArgs+=(
+                --set-default SSL_CERT_FILE ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
                 --prefix LD_LIBRARY_PATH : ${
                   lib.makeLibraryPath (
                     with pkgs;
