@@ -260,6 +260,7 @@ _MODEL_CACHE_RELPATH = os.path.join(".cache", "huggingface")
 _MODEL_CACHE_SUBDIRS = ("hub", "xet", "assets")
 _NIX_STORE = "/nix/store"
 _NIXOS_CURRENT_SYSTEM = "/run/current-system"
+_NIXOS_ETC_STATIC = "/etc/static"
 
 
 def _trusted_system_file(path: str) -> bool:
@@ -438,8 +439,8 @@ def proc_mount_refused(stderr: str) -> bool:
     return bool(_PROC_MOUNT_REFUSED.search(stderr or ""))
 
 
-def _system_true() -> str | None:
-    found = next(
+def _found_true() -> str | None:
+    return next(
         (
             p
             for p in ("/usr/bin/true", "/bin/true", f"{_NIXOS_CURRENT_SYSTEM}/sw/bin/true")
@@ -447,15 +448,36 @@ def _system_true() -> str | None:
         ),
         None,
     )
+
+
+def _system_true() -> str | None:
+    found = _found_true()
     return None if found is None else os.path.realpath(found)
 
 
-def _nixos_current_system() -> str | None:
+def _runnable_true(true: str) -> str:
+    """NixOS links true to the multi-call coreutils binary, which fails unless it is run as `true`."""
+    found = _found_true()
+    if found is None or os.path.basename(true) == "true":
+        return true
+    return os.path.join(os.path.realpath(os.path.dirname(found)), "true")
+
+
+def _nix_store_link(path: str) -> str | None:
     try:
-        target = os.readlink(_NIXOS_CURRENT_SYSTEM)
+        target = os.readlink(path)
     except OSError:
         return None
     return target if _within(target, _NIX_STORE) else None
+
+
+def _nixos_current_system() -> str | None:
+    return _nix_store_link(_NIXOS_CURRENT_SYSTEM)
+
+
+def _nixos_etc_static() -> str | None:
+    """NixOS links /etc files, the CA bundle included, through /etc/static."""
+    return _nix_store_link(_NIXOS_ETC_STATIC)
 
 
 def _preflight(bwrap: str, proc: tuple[str, ...]) -> "subprocess.CompletedProcess | None":
@@ -469,7 +491,7 @@ def _preflight(bwrap: str, proc: tuple[str, ...]) -> "subprocess.CompletedProces
             argv += ["--ro-bind-try", root, root]
     try:
         return subprocess.run(
-            [*argv, "--", true],
+            [*argv, "--", _runnable_true(true)],
             stdin = subprocess.DEVNULL,
             stdout = subprocess.DEVNULL,
             stderr = subprocess.PIPE,
@@ -966,13 +988,14 @@ def prepare(plan: ToolLaunchPlan) -> PreparedSandboxLaunch:
     system_roots = _without_studio_state(
         tuple(path for path in _SYSTEM_ROOTS if os.path.isdir(path))
     )
-    current_system = None
+    current_system = etc_static = None
     if os.path.isdir(_NIX_STORE) and any(
         path is not None and _within(path, _NIX_STORE)
         for path in (os.path.realpath(sys.executable), _system_true())
     ):
         system_roots += (_NIX_STORE,)
         current_system = _nixos_current_system()
+        etc_static = _nixos_etc_static()
     runtime_paths = _without_state_inside(_runtime_read_paths(workdir, system_roots, inner))
     if current_system:
         # Binding these would make /run/current-system a directory.
@@ -1057,6 +1080,8 @@ def prepare(plan: ToolLaunchPlan) -> PreparedSandboxLaunch:
                 argv += ["--ro-bind", path, path]
         if current_system:
             argv += ["--symlink", current_system, _NIXOS_CURRENT_SYSTEM]
+        if etc_static:
+            argv += ["--symlink", etc_static, _NIXOS_ETC_STATIC]
         # Mount points for both spellings must exist before / goes read-only.
         argv += ["--dir", workdir]
         if inner != workdir:

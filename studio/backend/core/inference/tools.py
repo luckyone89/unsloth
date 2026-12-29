@@ -10414,6 +10414,18 @@ def _windows_pathext(git_ext: str) -> tuple[str, ...]:
     return extensions
 
 
+_NIXOS_SYSTEM_BIN = "/run/current-system/sw/bin"
+
+
+def _nixos_system_bin() -> "str | None":
+    """NixOS keeps ls, cat and bash here, not in /usr/bin. Trusted only when it is in the read-only store."""
+    if sys.platform != "linux" or not os.path.isdir(_NIXOS_SYSTEM_BIN):
+        return None
+    if not os.path.realpath(_NIXOS_SYSTEM_BIN).startswith("/nix/store/"):
+        return None
+    return _NIXOS_SYSTEM_BIN
+
+
 def _safe_path(shell: "str | None" = None) -> "tuple[str, str]":
     exe_dir = os.path.dirname(sys.executable)
     path_entries = [exe_dir] if exe_dir else []
@@ -10432,6 +10444,9 @@ def _safe_path(shell: "str | None" = None) -> "tuple[str, str]":
         path_entries.extend([os.path.join(sysroot, "System32"), sysroot])
     else:
         path_entries.extend(["/usr/local/bin", "/usr/bin", "/bin"])
+        nixos_bin = _nixos_system_bin()
+        if nixos_bin:
+            path_entries.append(nixos_bin)
 
     # User-writable shims let a planted rg.exe auto-run, so only system roots count.
     git_ext = ""

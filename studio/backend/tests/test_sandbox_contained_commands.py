@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -549,3 +550,31 @@ def test_process_name_kills_stay_blocked_on_macos(name):
     assert tools._bash_exec(f"{name} sleep", None, 60, _SESSION).startswith(
         f"Blocked command(s) for safety: {name}"
     )
+
+
+@pytest.mark.parametrize(
+    ("platform", "present", "target", "expected"),
+    [
+        ("linux", True, "/nix/store/abc-system-path/bin", True),
+        ("linux", True, "/home/user/bin", False),
+        ("linux", False, "/nix/store/abc-system-path/bin", False),
+        ("darwin", True, "/nix/store/abc-system-path/bin", False),
+    ],
+)
+def test_safe_path_ends_with_the_nixos_system_profile(
+    monkeypatch, platform, present, target, expected
+):
+    nixos_bin = "/run/current-system/sw/bin"
+    real_isdir, real_realpath = os.path.isdir, os.path.realpath
+    monkeypatch.setattr(tools.sys, "platform", platform)
+    monkeypatch.setattr(
+        tools.os.path, "isdir", lambda p: present if p == nixos_bin else real_isdir(p)
+    )
+    monkeypatch.setattr(
+        tools.os.path,
+        "realpath",
+        lambda p, *a, **kw: target if p == nixos_bin else real_realpath(p, *a, **kw),
+    )
+    entries = tools._safe_path()[0].split(os.pathsep)
+    assert (entries[-1] == nixos_bin) is expected
+    assert (nixos_bin in entries) is expected

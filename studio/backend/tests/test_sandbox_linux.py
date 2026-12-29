@@ -2994,6 +2994,7 @@ def test_a_launch_binds_the_store_when_system_files_link_into_it(tmp_path, monke
     monkeypatch.setattr(
         sandbox_linux, "_nixos_current_system", lambda: "/nix/store/xyz-nixos-system"
     )
+    monkeypatch.setattr(sandbox_linux, "_nixos_etc_static", lambda: "/nix/store/xyz-etc/etc")
     # Binding this NixOS interpreter path would turn /run/current-system into a directory.
     nixos_python = "/run/current-system/sw/bin/python3"
     real_runtime = sandbox_linux._runtime_read_paths
@@ -3007,6 +3008,7 @@ def test_a_launch_binds_the_store_when_system_files_link_into_it(tmp_path, monke
         assert (("/nix/store", "/nix/store") in _pairs(launch.argv, "--ro-bind-try")) is linked
         symlinks = _pairs(launch.argv, "--symlink")
         assert (("/nix/store/xyz-nixos-system", "/run/current-system") in symlinks) is linked
+        assert (("/nix/store/xyz-etc/etc", "/etc/static") in symlinks) is linked
         assert ((nixos_python, nixos_python) in _pairs(launch.argv, "--ro-bind")) is not linked
     finally:
         launch.cleanup()
@@ -3039,6 +3041,17 @@ def test_the_preflight_runs_a_nix_store_true_with_the_store_bound(monkeypatch):
     argv = seen[0]
     assert argv[-1] == nix_true
     assert ("--ro-bind-try", "/nix/store", "/nix/store") in zip(argv, argv[1:], argv[2:])
+
+
+def test_a_multi_call_true_is_run_by_its_own_name(monkeypatch):
+    links = {
+        "/run/current-system/sw/bin/true": "/nix/store/abc-coreutils/bin/coreutils",
+        "/run/current-system/sw/bin": "/nix/store/xyz-system-path/bin",
+    }
+    monkeypatch.setattr(sandbox_linux, "_found_true", lambda: "/run/current-system/sw/bin/true")
+    monkeypatch.setattr(os.path, "realpath", lambda p, **kw: links.get(p, p))
+    true = sandbox_linux._system_true()
+    assert sandbox_linux._runnable_true(true) == "/nix/store/xyz-system-path/bin/true"
 
 
 def test_an_inconclusive_preflight_backs_off_then_retries(monkeypatch, _no_proc_layout_left_behind):
