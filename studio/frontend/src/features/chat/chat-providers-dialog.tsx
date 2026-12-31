@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
+import { SETTINGS_PAGE_HEADER } from "@/features/settings/components/settings-page-header";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -65,7 +66,13 @@ import { useT } from "@/i18n";
 import { ApiProviderLogo } from "./api-provider-logo";
 import { ConnectionGallery, buildConnectionGallery } from "./connection-gallery";
 import { ConnectionModelList } from "./connection-model-list";
+import { ProviderUsageLink, useProviderUsage } from "@/features/usage/provider-usage";
+import { openUsage } from "@/features/usage/usage-dialog-store";
+import { UsageIcon } from "@/lib/hugeicons-derived";
 import { ConnectionRow, ConnectionStatusLine } from "./connection-row";
+import { ConnectionServerModels } from "./connection-server-models";
+import { CustomReasoningLevelsField } from "./custom-reasoning-levels-field";
+import { mayManageServerModels } from "./server-models";
 import {
   type ConnectionCheck,
   checkFailureDetail,
@@ -101,7 +108,9 @@ import {
 
 import {
   type CustomReasoningConfig,
+  customReasoningForSave,
   normalizeCustomReasoningConfig,
+  styleSendsEffort,
 } from "./custom-reasoning";
 import { normalizeProviderBaseUrl } from "./provider-base-url";
 import {
@@ -373,7 +382,7 @@ function shouldShowProviderApiType(providerType: string): boolean {
 }
 
 const PROVIDERS_INTRO =
-  "Use cloud providers, your own servers or other computers running Unsloth in chat, Images and Video.";
+  "Use cloud providers, your own servers or other computers running Unsloth.";
 
 type FormCheck =
   | { state: "checking" }
@@ -463,6 +472,7 @@ export function ChatProvidersSettings({
   const [page, setPage] = useState<"list" | "form">("list");
   const t = useT();
   const navigate = useNavigate();
+  const providerUsage = useProviderUsage();
   const [providerType, setProviderType] = useState<string>("");
   const [apiKey, setApiKey] = useState("");
   const [showApiKey, setShowApiKey] = useState(false);
@@ -526,6 +536,7 @@ export function ChatProvidersSettings({
   const [sharedDraft, setSharedDraft] = useState(false);
   const [requestUsage, setRequestUsage] = useState(false);
   const [remoteToolsOnly, setRemoteToolsOnly] = useState(false);
+  const [holdMcpTools, setHoldMcpTools] = useState(false);
   const isRemoteUnsloth = providerType === REMOTE_UNSLOTH_PROVIDER_TYPE;
   const remoteToolsRef = useRef<HTMLButtonElement | null>(null);
   const showRemoteTools = useSettingsDialogStore(
@@ -607,6 +618,8 @@ export function ChatProvidersSettings({
     (!editingProviderId || editingBackendProviderType === "custom");
   const showCustomReasoning =
     isCustomReasoningConnection && apiType === "chat_completions";
+  const showHoldMcpTools =
+    showCustomReasoning || ["vllm", "sglang", "ollama"].includes(providerType);
   const runsStudioToolsLocally =
     !decisionsOnly &&
     providerModelSupportsStudioTools(
@@ -842,7 +855,10 @@ export function ChatProvidersSettings({
 
   const pageTopRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    pageTopRef.current?.scrollIntoView({ block: "start" });
+    // scrollIntoView would scroll past the margin above the title.
+    pageTopRef.current
+      ?.closest("[data-settings-main-scroll]")
+      ?.scrollTo({ top: 0 });
   }, [page]);
 
   useEffect(() => {
@@ -896,6 +912,7 @@ export function ChatProvidersSettings({
     setApiType("chat_completions");
     setReasoningConfig(null);
     setRequestUsage(false);
+    setHoldMcpTools(false);
     setEditingBackendProviderType(null);
     const entry = registryByType.get(providerType);
     if (!entry) {
@@ -1025,6 +1042,7 @@ export function ChatProvidersSettings({
     setSharedDraft(false);
     setRequestUsage(false);
     setRemoteToolsOnly(false);
+    setHoldMcpTools(false);
     modelFieldsAtOpenRef.current = null;
     formCheckRequestRef.current += 1;
     checkedKeyRef.current = "";
@@ -1575,12 +1593,13 @@ export function ChatProvidersSettings({
           ? { compactionMode: compactionModeDraft }
           : {}),
         reasoningConfig: isCustomReasoningConnection
-          ? (showCustomReasoning ? reasoningConfig : null)
+          ? (showCustomReasoning ? customReasoningForSave(reasoningConfig) : null)
           : undefined,
         extraHeaders,
         ...(showShareToggle && sharedDraft ? { shared: true } : {}),
         ...(showCustomReasoning && requestUsage ? { requestUsage: true } : {}),
         ...(isRemoteUnsloth && remoteToolsOnly ? { remoteToolsOnly: true } : {}),
+        ...(showHoldMcpTools && holdMcpTools ? { holdMcpTools: true } : {}),
         apiKey: apiKey.trim(),
 
       });
@@ -1773,7 +1792,7 @@ export function ChatProvidersSettings({
           ? (compactionModeDraft === "summary" ? null : compactionModeDraft)
           : undefined,
         reasoningConfig: isCustomReasoningConnection
-          ? (showCustomReasoning ? reasoningConfig : null)
+          ? (showCustomReasoning ? customReasoningForSave(reasoningConfig) : null)
           : undefined,
         extraHeaders,
         ...(showShareToggle && sharedDraft !== (existing.shared === true)
@@ -1784,6 +1803,9 @@ export function ChatProvidersSettings({
           : {}),
         ...(isRemoteUnsloth && remoteToolsOnly !== (existing.remoteToolsOnly === true)
           ? { remoteToolsOnly }
+          : {}),
+        ...(showHoldMcpTools && holdMcpTools !== (existing.holdMcpTools === true)
+          ? { holdMcpTools }
           : {}),
         ...(credentialEdit.action === "replace"
           ? { apiKey: credentialEdit.apiKey }
@@ -1958,6 +1980,7 @@ export function ChatProvidersSettings({
     setSharedDraft(provider.shared === true);
     setRequestUsage(provider.requestUsage === true);
     setRemoteToolsOnly(provider.remoteToolsOnly === true);
+    setHoldMcpTools(provider.holdMcpTools === true);
     modelFieldsAtOpenRef.current = null;
     formCheckRequestRef.current += 1;
     // A browser-held key prefilled into the field was not typed, so opening the form does not check it.
@@ -1971,6 +1994,7 @@ export function ChatProvidersSettings({
         provider.isReasoningModel === true ||
         provider.requestUsage === true ||
         provider.remoteToolsOnly === true ||
+        provider.holdMcpTools === true ||
         provider.autoReloadModels === true ||
         newModelCheckOf(provider) !== "daily",
     );
@@ -2629,6 +2653,7 @@ export function ChatProvidersSettings({
                     checked={reasoningConfig?.enabled === true}
                     aria-describedby="provider-reasoning-support-help"
                     onCheckedChange={(checked) => setReasoningConfig({
+                      ...reasoningConfig,
                       enabled: checked === true,
                       style: reasoningConfig?.style ?? "reasoning_effort",
                     })}
@@ -2650,6 +2675,7 @@ export function ChatProvidersSettings({
                     <Select
                       value={reasoningConfig.style}
                       onValueChange={(style) => setReasoningConfig({
+                        ...reasoningConfig,
                         enabled: true,
                         style: style as CustomReasoningConfig["style"],
                       })}
@@ -2676,6 +2702,15 @@ export function ChatProvidersSettings({
                   </div>
                 </div>
               ) : null}
+              {reasoningConfig?.enabled && styleSendsEffort(reasoningConfig.style) ? (
+                <CustomReasoningLevelsField
+                  levels={reasoningConfig.effort_levels}
+                  onChange={(levels) => {
+                    const { effort_levels: _, ...rest } = reasoningConfig;
+                    setReasoningConfig(levels ? { ...rest, effort_levels: levels } : rest);
+                  }}
+                />
+              ) : null}
             </>
           ) : null}
           {showCustomReasoning ? (
@@ -2700,6 +2735,31 @@ export function ChatProvidersSettings({
                 checked={requestUsage}
                 onCheckedChange={setRequestUsage}
                 aria-describedby="provider-request-usage-help"
+              />
+            </div>
+          ) : null}
+          {showHoldMcpTools ? (
+            <div className="flex items-start justify-between gap-4 py-3">
+              <div className="flex min-w-0 flex-col gap-0.5">
+                <Label
+                  htmlFor="provider-hold-mcp-tools"
+                  className="text-sm font-medium"
+                >
+                  {t("settings.apiKeys.holdMcpTools.label")}
+                </Label>
+                <p
+                  id="provider-hold-mcp-tools-help"
+                  className="text-xs leading-snug text-muted-foreground"
+                >
+                  {t("settings.apiKeys.holdMcpTools.description")}
+                </p>
+              </div>
+              <Switch
+                className="mt-[var(--ui-title-cap-inset)]"
+                id="provider-hold-mcp-tools"
+                checked={holdMcpTools}
+                onCheckedChange={setHoldMcpTools}
+                aria-describedby="provider-hold-mcp-tools-help"
               />
             </div>
           ) : null}
@@ -3633,7 +3693,13 @@ export function ChatProvidersSettings({
 
   return (
     <div ref={pageTopRef} className="settings-page min-h-0">
-      <header className="flex max-w-[calc(760px*var(--ui-space-scale,1))] flex-col gap-1">
+      <header
+        className={cn(
+          SETTINGS_PAGE_HEADER,
+          "max-w-[calc(760px*var(--ui-space-scale,1))]",
+        )}
+      >
+        <div className="flex min-w-0 flex-col gap-1">
         <h1 className="text-xl font-semibold font-heading">Model providers</h1>
         <p className="text-xs text-muted-foreground">
           {PROVIDERS_INTRO}{" "}
@@ -3651,6 +3717,17 @@ export function ChatProvidersSettings({
             </button>
           )}
         </p>
+        </div>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          className="shrink-0 gap-1.5 rounded-full"
+          onClick={() => openUsage()}
+        >
+          <HugeiconsIcon icon={UsageIcon} strokeWidth={1.75} className="size-4" />
+          {t("shell.navigation.usage")}
+        </Button>
       </header>
 
       <div className="max-w-[calc(760px*var(--ui-space-scale,1))]">
@@ -3749,12 +3826,27 @@ export function ChatProvidersSettings({
                       ) : null}
                     </>
                   }
+                  usage={
+                    <ProviderUsageLink usage={providerUsage.get(provider.id)} />
+                  }
                   busy={mutatingProvider}
                   checking={checkingIds[provider.id] === true}
                   onEdit={() => void editProvider(provider)}
                   onCheck={() => void checkConnection(provider, { interactive: true })}
                   onDelete={() => setPendingDeleteProvider(provider)}
                   onEnabledChange={(next) => void setProviderEnabled(provider, next)}
+                  footer={
+                    mayManageServerModels(provider, {
+                      enabled,
+                      isOwner: isAccountOwner === true,
+                    }) ? (
+                      <ConnectionServerModels
+                        providerId={provider.id}
+                        providerName={provider.name}
+                        checkedAt={checks[provider.id]?.checkedAt}
+                      />
+                    ) : null
+                  }
                 />
               );
             })

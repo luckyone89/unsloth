@@ -4,7 +4,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import type * as PresetApi from "../src/features/generation-presets/api.ts";
 import { readText } from "./helpers/kit.ts";
+import { loadWithStubs } from "./helpers/module-stubs.ts";
 
 const IMAGES = readText("../src/features/images/images-page.tsx");
 const VIDEO = readText("../src/features/video/video-page.tsx");
@@ -59,7 +61,7 @@ for (const [page, source] of [
 
   test(`${page}: a preset's negative prompt is revealed, not applied behind a closed field`, () => {
     const apply = source.slice(source.indexOf("PresetParams = useCallback("));
-    const setter = apply.indexOf("setNegativePrompt(params.negativePrompt);");
+    const setter = apply.search(/setNegative(Prompt\(params\.negativePrompt|Choice\(negativeFromStored\(params\))\);/);
     assert.ok(setter > 0);
     assert.match(
       apply.slice(setter, setter + 400),
@@ -67,6 +69,27 @@ for (const [page, source] of [
     );
   });
 }
+
+test("closing Images at download consent keeps the recipe of the model Generate recalls", () => {
+  assert.match(IMAGES, /const planningPick = pickInFlight && busy !== "loading";/);
+  assert.match(IMAGES, /planningPick && !pickRecipeSuperseded\.current\?\.\(\)/);
+  assert.match(IMAGES, /useMediaGenerationPresets\(\{\s*deferRecipeSave,/);
+  assert.match(VIDEO, /useMediaGenerationPresets\(\{\s*deferRecipeSave,/);
+  const video = VIDEO.match(/const deferRecipeSave = useCallback\(\s*(\(\) => [^\n]*),\s*\[busy, pickOnTrial\]/)?.[1];
+  assert.ok(video);
+  const deferred = (pickOnTrial: boolean, busy: string | null, superseded: boolean) =>
+    new Function("pickOnTrial", "busy", "pickRecipeSuperseded", `return (${video})()`)(
+      pickOnTrial, busy, { current: () => superseded },
+    );
+  assert.equal(deferred(true, null, false), true);
+  assert.equal(deferred(true, "loading", false), false, "a started load saves its settings");
+  assert.equal(deferred(true, null, true), false, "a preset chosen after the pick is the user's own");
+  assert.equal(deferred(false, null, false), false);
+  // Both the 400 ms timer and the beforeunload flush write currentParams.
+  assert.match(HOOK, /if \(!deferRecipeSave\?\.\(\)\) latestSettingsRef\.current = settings;/);
+  assert.match(HOOK, /if \(!presetsReady \|\| deferRecipeSave\?\.\(\)\) \{\s*return;\s*\}\s*const timer/);
+  assert.match(HOOK, /\[deferRecipeSave, kind, presetsReady, queueWrite, settings\]/);
+});
 
 test("the form claim counter is readable, so a pick can tell it was superseded", () => {
   assert.match(HOOK, /const formClaimId = useCallback\(\(\) => formClaim\.current, \[\]\);/);
@@ -142,4 +165,24 @@ test("video defers both status seeds to a preset picked during the load", () => 
       seed.indexOf("modelSeeded.current = true;"),
     "the confirmed pick's question is answered once, in the later of the two effects",
   );
+});
+
+test("a preset copy is never resent on a network error, and a named save still is", async () => {
+  const calls: unknown[] = [];
+  const { upsertMediaGenerationPreset } = loadWithStubs<typeof PresetApi>(
+    new URL("../src/features/generation-presets/api.ts", import.meta.url),
+    {
+      "@/features/auth": {
+        authFetch: async (url: string, _init: RequestInit, options?: { retryNetworkErrors?: boolean }) => {
+          calls.push([url, options?.retryNetworkErrors ?? true]);
+          return Response.json({ saved: true });
+        },
+      },
+    },
+  );
+  const preset = { name: "Default 1", params: {} };
+  await upsertMediaGenerationPreset("image", preset, true);
+  await upsertMediaGenerationPreset("image", preset);
+  const url = "/api/settings/generation-presets/image/custom";
+  assert.deepEqual(calls, [[`${url}?copy=true`, false], [url, true]]);
 });

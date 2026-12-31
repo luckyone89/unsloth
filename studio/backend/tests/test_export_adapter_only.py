@@ -20,6 +20,9 @@ from test_export_absolute_paths import (  # noqa: E402
     _install_export_backend_stubs,
     _load_module,
 )
+from core.inference.diffusion_torchao_patches import install_peft_torchao_dispatch_guard  # noqa: E402
+
+install_peft_torchao_dispatch_guard()
 
 LORA = {"save_directory": "out-lora"}
 GGUF_LORA = {"save_directory": "out-lora", "gguf": True}
@@ -330,6 +333,47 @@ def _backend(
     backend = mod.ExportBackend.__new__(mod.ExportBackend)
     backend.cleanup_memory = lambda: None
     return backend
+
+
+@pytest.mark.parametrize("own_processor", [True, False], ids = ["vision-run", "text-only-run"])
+@pytest.mark.parametrize("audio_type", [None, "audio_vlm"])
+def test_cpu_export_of_a_vision_adapter_keeps_the_processor(
+    monkeypatch, tmp_path, own_processor, audio_type
+):
+    tokenizer = types.SimpleNamespace(chat_template = "{{ trained }}")
+
+    class Text:
+        @staticmethod
+        def from_pretrained(**kwargs):
+            return types.SimpleNamespace(), tokenizer
+
+    class Processor:
+        def __init__(self, source):
+            self.source, self.tokenizer, self.chat_template = source, object(), "{{ base }}"
+
+    class AutoProcessor:
+        @staticmethod
+        def from_pretrained(source, **kwargs):
+            # A folder without a processor gives its tokenizer back.
+            return Processor(source) if own_processor or source == "org/base" else object()
+
+    backend = _backend(monkeypatch, Text)
+    mod = sys.modules[type(backend).__module__]
+    monkeypatch.setattr(mod, "_IS_CPU_BACKEND", True)
+    monkeypatch.setattr(mod, "is_vision_model", lambda *a, **k: True)
+    monkeypatch.setattr(mod, "detect_audio_type", lambda *a, **k: audio_type)
+    monkeypatch.setitem(
+        sys.modules, "transformers", types.SimpleNamespace(AutoProcessor = AutoProcessor)
+    )
+    (tmp_path / "adapter_config.json").write_text("{}")
+    ok, message = backend.load_checkpoint(str(tmp_path))
+
+    assert ok, message
+    assert backend.is_peft and not backend.is_vision
+    processor = backend.current_tokenizer
+    assert processor.source == (str(tmp_path) if own_processor else "org/base")
+    assert processor.tokenizer is tokenizer
+    assert processor.chat_template == "{{ trained }}"
 
 
 @pytest.mark.parametrize(
